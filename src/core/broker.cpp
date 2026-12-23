@@ -17,6 +17,12 @@ auto& partition_at(auto& topic, PartitionId id) {
     return topic[id];
 }
 
+void validate_group(const std::string& group) {
+    if (group.empty() || group.size() > std::numeric_limits<std::uint16_t>::max()) {
+        throw std::invalid_argument("group must contain 1 to 65535 bytes");
+    }
+}
+
 // Start each broker at a fresh point so receipts from before a restart
 // are unlikely to match a newly issued delivery for the same offset.
 Receipt initial_sequence() {
@@ -137,6 +143,93 @@ std::string Broker::load_record(const Record& record) const {
         return disk_->read(std::get<storage::Location>(record));
     }
     return std::get<std::string>(record);
+}
+
+std::optional<Delivery> Broker::poll(const std::string& topic, const std::string& group,
+                                     PartitionId partition) {
+    validate_group(group);
+    const std::lock_guard lock(mutex_);
+    auto& state = partition_at(topics_.at(topic), partition);
+    if (state.records.empty()) {
+        return std::nullopt;
+    }
+    auto& progress = state.groups[group];
+    if (progress.next == state.records.size()) {
+        return std::nullopt;
+    }
+    if (progress.active && now_() < progress.active->expires) {
+        throw GroupBusy{};
+    }
+    auto payload = load_record(state.records[progress.next]);
+    const Receipt receipt = ++sequence_;
+    progress.active = Lease{receipt, now_() + lease_duration};
+    return Delivery{progress.next, receipt, std::move(payload)};
+}
+
+Offset Broker::commit(const std::string& topic, const std::string& group,
+                      Offset processed, Receipt receipt, PartitionId partition) {
+    validate_group(group);
+    const std::lock_guard lock(mutex_);
+    auto& groups = partition_at(topics_.at(topic), partition).groups;
+    const auto it = groups.find(group);
+    if (it == groups.end()) {
+        throw InvalidReceipt{};
+    }
+    auto& progress = it->second;
+    // The client may have lost the previous reply. Preserve any newer lease.
+    if (progress.next > 0 && processed == progress.next - 1 && receipt == progress.last_committed) {
+        return progress.next;
+    }
+    if (processed != progress.next || !progress.active || progress.active->receipt != receipt
+        || now_() >= progress.active->expires) {
+        throw InvalidReceipt{};
+    }
+    const Offset next = processed + 1;
+    if (disk_) {
+        disk_->write_commit(topic, {partition, group, next, receipt});
+    }
+    progress.next = next;
+    progress.last_committed = receipt;
+    progress.active.reset();
+    return next;
+}
+
+Offset Broker::position(const std::string& topic, const std::string& group, PartitionId partition) const {
+    validate_group(group);
+    const std::lock_guard lock(mutex_);
+    const auto& groups = partition_at(topics_.at(topic), partition).groups;
+    const auto it = groups.find(group);
+    return it == groups.end() ? 0 : it->second.next;
+}
+
+std::optional<GroupPosition> Broker::next_group(const std::string& topic, const std::string& after) const {
+    const std::lock_guard lock(mutex_);
+    const auto& groups = partition_at(topics_.at(topic), 0).groups;
+    for (auto it = groups.upper_bound(after); it != groups.end(); ++it) {
+        if (it->second.next > 0) {
+            return GroupPosition{it->first, it->second.next, it->second.last_committed};
+        }
+    }
+    return std::nullopt;
+}
+
+void Broker::advance_group(const std::string& topic, const GroupPosition& position) {
+    validate_group(position.group);
+    const std::lock_guard lock(mutex_);
+    auto& state = partition_at(topics_.at(topic), 0);
+    if (position.next > state.records.size()) {
+        throw InvalidOffset{};
+    }
+    auto& progress = state.groups[position.group];
+    if (position.next <= progress.next) {
+        return;
+    }
+    if (disk_) {
+        disk_->write_commit(topic, {0, position.group, position.next, position.receipt, true});
+    }
+    progress.next = position.next;
+    progress.last_committed = position.receipt;
+    progress.active.reset();
 }
 
 } // namespace fluxmq
