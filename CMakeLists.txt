@@ -8,7 +8,7 @@ target_include_directories(fluxmq_core PUBLIC src)
 target_compile_features(fluxmq_core PUBLIC cxx_std_20)
 target_link_libraries(fluxmq_core PUBLIC Threads::Threads)
 
-add_library(fluxmq_net STATIC src/net/replica_state.cpp)
+add_library(fluxmq_net STATIC src/net/replica_state.cpp src/net/protocol.cpp)
 target_link_libraries(fluxmq_net PUBLIC fluxmq_core)
 
 include(CTest)
