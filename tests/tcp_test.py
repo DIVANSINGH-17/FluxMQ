@@ -175,10 +175,76 @@ class BrokerNetworkTest(unittest.TestCase):
             for sock in waiting:
                 self.assertEqual(receive_frame(sock), b"\x00")
 
+    def test_stream_boundaries_and_payloads(self):
+        with self.connect() as sock:
+            create = frame(b"\x01\x00\x01x")
+            for byte in create:
+                sock.sendall(bytes([byte]))
+            self.assertEqual(receive_frame(sock), b"\x00")
 
+            payload = b"a\0b\n\xff"
+            append = b"\x02\x00\x01x"
+            read = b"\x03\x00\x01x"
+            sock.sendall(frame(append + payload) + frame(append))
+            self.assertEqual(receive_frame(sock), b"\x00" + struct.pack("!Q", 0))
+            self.assertEqual(receive_frame(sock), b"\x00" + struct.pack("!Q", 1))
+            for offset, expected in enumerate([b"\x00" + payload, b"\x00", b"\x02"]):
+                sock.sendall(frame(read + struct.pack("!Q", offset)))
+                self.assertEqual(receive_frame(sock), expected)
+            sock.sendall(frame(read + struct.pack("!Q", 2**64 - 1)))
+            self.assertEqual(receive_frame(sock), b"\x04")
 
+    def test_malformed_bodies_preserve_framing(self):
+        with self.connect() as sock:
+            for body in (b"\x01", b"\xff\x00\x01x", b"\x01\x00\x00", b"\x02\x00\x02x",
+                         b"\x01\x00\x01yextra", b"\x03\x00\x01yshort",
+                         b"\x04\x00\x01x\x00\x00", b"\x05\x00\x01x\x00\x01gincomplete",
+                         b"\x06\x00\x01x\x00\x01gextra"):
+                sock.sendall(frame(body))
+                self.assertEqual(receive_frame(sock), b"\x05")
+            sock.sendall(frame(b"\x01\x00\x01y"))
+            self.assertEqual(receive_frame(sock), b"\x00")
 
+    def test_bad_lengths_and_disconnects(self):
+        self.cli("create", "z")
+        incomplete_append = frame(b"\x02\x00\x01zpartial")[:-1]
+        for wire in (b"\x00\x00", struct.pack("!I", 0), struct.pack("!I", MAX_BODY + 1),
+                     incomplete_append):
+            with self.connect() as sock:
+                sock.sendall(wire)
+                sock.shutdown(socket.SHUT_WR)
+                self.assertEqual(sock.recv(1), b"")
+        self.assertEqual(self.cli("read", "z", "0"), b"caught up\n")
 
+    def test_largest_frame(self):
+        with self.connect() as sock:
+            sock.sendall(frame(b"\x01\x00\x01m"))
+            self.assertEqual(receive_frame(sock), b"\x00")
+            payload = b"p" * (MAX_BODY - 4)
+            sock.sendall(frame(b"\x02\x00\x01m" + payload))
+            self.assertEqual(receive_frame(sock), b"\x00" + struct.pack("!Q", 0))
+            sock.sendall(frame(b"\x03\x00\x01m" + struct.pack("!Q", 0)))
+            self.assertEqual(receive_frame(sock), b"\x00" + payload)
+        self.assertTrue(self.cli("poll", "m", "big").endswith(b"record: " + payload + b"\n"))
+
+    def test_client_request_bytes_and_incomplete_response(self):
+        # Act as the server to check the C++ client's bytes independently.
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(5)
+            port = listener.getsockname()[1]
+            with subprocess.Popen([EXECUTABLE, "read", str(port), "orders", "258"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as client:
+                conn, _ = listener.accept()
+                with conn:
+                    conn.settimeout(5)
+                    self.assertEqual(receive_frame(conn), b"\x03\x00\x06orders" + struct.pack("!Q", 258))
+                    conn.sendall(frame(b"\x00placed")[:-1])
+                output, error = client.communicate(timeout=5)
+                self.assertEqual(client.returncode, 1)
+                self.assertEqual(output, b"")
+                self.assertIn(b"complete response", error)
 
 
 
