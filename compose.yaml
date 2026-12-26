@@ -1,0 +1,24 @@
+# A leader and a follower on one machine. FluxMQ listens on loopback only, so all
+# containers share the network of `net`, and clients run inside it as well:
+#   docker compose exec leader fluxmq append 9100 orders Pizza
+services:
+  net:
+    image: alpine:3.22
+    command: sleep infinity
+    init: true
+  follower:
+    build: .
+    image: fluxmq
+    network_mode: service:net
+    depends_on: [net]
+    volumes: [follower:/data]
+    command: serve 9101 --data-dir /data --follower orders
+  leader:
+    image: fluxmq
+    network_mode: service:net
+    depends_on: [follower]
+    volumes: [leader:/data]
+    command: serve 9100 --data-dir /data --leader orders 9101
+volumes:
+  follower:
+  leader:

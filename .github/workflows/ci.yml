@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: Linux GCC, os: ubuntu-24.04, cxx: g++}
+          - {name: Linux Clang, os: ubuntu-24.04, cxx: clang++}
+          - {name: macOS, os: macos-15, cxx: clang++}
+          - {name: Address and UB sanitizers, os: ubuntu-24.04, cxx: clang++, sanitize: "address,undefined"}
+          - {name: Thread sanitizer, os: ubuntu-24.04, cxx: clang++, sanitize: thread}
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      CXX: ${{ matrix.cxx }}
+      # Servers run as child processes, so make any report end them with a failure.
+      ASAN_OPTIONS: halt_on_error=1
+      UBSAN_OPTIONS: halt_on_error=1
+      TSAN_OPTIONS: halt_on_error=1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DFLUXMQ_BENCHMARKS=ON
+          -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+          ${{ matrix.sanitize && format('-DCMAKE_CXX_FLAGS=-fsanitize={0}', matrix.sanitize) || '' }}
+      - name: Build
+        run: cmake --build build -j4
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+  docker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build --target test .
+      - run: docker build -t fluxmq .
+      - run: docker run --rm fluxmq --version
