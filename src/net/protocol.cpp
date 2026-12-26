@@ -20,6 +20,40 @@ std::string offset_reply(Offset offset) {
     return response;
 }
 
+std::string handle_group_request(Broker& broker, Replication* replication, Operation operation, const std::string& topic,
+                                 PartitionId partition, std::string_view data) {
+    if (data.size() < 2) {
+        return reply(Status::invalid_request);
+    }
+    const auto size = read_integer(data.substr(0, 2));
+    data.remove_prefix(2);
+    const auto trailing = operation == Operation::commit ? delivery_metadata_size : 0;
+    if (size == 0 || data.size() != size + trailing) {
+        return reply(Status::invalid_request);
+    }
+    const std::string group(data.substr(0, size));
+    data.remove_prefix(size);
+    if (operation == Operation::position) {
+        return offset_reply(broker.position(topic, group, partition));
+    }
+    if (operation == Operation::commit) {
+        const auto processed = read_integer(data.substr(0, 8));
+        const auto receipt = read_integer(data.substr(8, 8));
+        if (replication && partition == 0) {
+            return offset_reply(replication->commit(group, processed, receipt));
+        }
+        return offset_reply(broker.commit(topic, group, processed, receipt, partition));
+    }
+    const auto delivery = broker.poll(topic, group, partition);
+    if (!delivery) {
+        return reply(Status::end_of_log);
+    }
+    auto response = offset_reply(delivery->offset);
+    append_integer(response, delivery->receipt, 8);
+    response.append(delivery->payload);
+    return response;
+}
+
 } // namespace
 
 std::string encode_request(const Request& request) {
@@ -63,6 +97,132 @@ std::string encode_request(const Request& request) {
         }
     }
     return body;
+}
+
+std::string handle_request(Broker& broker, Replication* replication, std::string_view body) {
+    if (body.size() > max_body_size && body.front() != Replication::copy_record) {
+        return reply(Status::invalid_request);
+    }
+    const auto prefix = take_topic_prefix(body);
+    if (!prefix) {
+        return reply(Status::invalid_request);
+    }
+    const auto operation = static_cast<Operation>(prefix->code);
+    const std::string topic(prefix->topic);
+    const auto partition = prefix->selector.value_or(0);
+
+    try {
+        if (replication && topic != replication->topic()) {
+            return reply(Status::unknown_topic);
+        }
+        if (prefix->code == Replication::probe || prefix->code == Replication::copy_record ||
+            prefix->code == Replication::copy_group) {
+            if (!replication) {
+                return reply(Status::wrong_role);
+            }
+            if (prefix->selector) {
+                return reply(Status::invalid_request);
+            }
+            return replication->handle_peer(prefix->code, body);
+        }
+        const bool any_role = operation == Operation::read || operation == Operation::partitions ||
+                              operation == Operation::promote || operation == Operation::role;
+        if (replication && !replication->leading() && !any_role) {
+            return reply(Status::wrong_role);
+        }
+        switch (operation) {
+        case Operation::create:
+            if (!body.empty()) {
+                return reply(Status::invalid_request);
+            }
+            return reply(broker.create_topic(topic, prefix->selector.value_or(1))
+                             ? Status::ok : Status::topic_exists);
+        case Operation::partitions: {
+            if (!body.empty() || prefix->selector) {
+                return reply(Status::invalid_request);
+            }
+            auto response = reply(Status::ok);
+            append_integer(response, broker.partition_count(topic), 2);
+            return response;
+        }
+        case Operation::append:
+            if (replication) {
+                if (partition != 0) {
+                    return reply(Status::invalid_partition);
+                }
+                return offset_reply(replication->append(body));
+            }
+            return offset_reply(broker.append(topic, std::string(body), partition));
+        case Operation::sync: {
+            if (prefix->selector || body.size() > std::numeric_limits<std::uint16_t>::max()) {
+                return reply(Status::invalid_request);
+            }
+            if (!replication) {
+                return reply(Status::wrong_role);
+            }
+            const auto progress = replication->sync(std::string(body));
+            auto response = offset_reply(progress.follower_next);
+            append_integer(response, progress.leader_next, 8);
+            response.append(progress.resume_group);
+            return response;
+        }
+        case Operation::promote:
+        case Operation::role: {
+            const bool promote = operation == Operation::promote;
+            if (prefix->selector || body.size() != (promote ? 2 : 0)) {
+                return reply(Status::invalid_request);
+            }
+            if (!replication) {
+                return reply(Status::wrong_role);
+            }
+            if (promote) {
+                return offset_reply(replication->promote(static_cast<std::uint16_t>(read_integer(body))));
+            }
+            const auto report = replication->report();
+            auto response = reply(Status::ok);
+            response.push_back(static_cast<char>(report.state.role));
+            append_integer(response, report.state.term, 8);
+            append_integer(response, report.next, 8);
+            append_integer(response, report.follower_port, 2);
+            return response;
+        }
+        case Operation::read: {
+            if (body.size() != 8) {
+                return reply(Status::invalid_request);
+            }
+            const auto record = broker.read(topic, read_integer(body), partition);
+            if (!record) {
+                return reply(Status::end_of_log);
+            }
+            return reply(Status::ok) + *record;
+        }
+        case Operation::poll:
+        case Operation::commit:
+        case Operation::position:
+            return handle_group_request(broker, replication, operation, topic, partition, body);
+        }
+    } catch (const ReplicationError& error) {
+        log_line("Replication error", error.what());
+        return reply(error.status);
+    } catch (const GroupBusy&) {
+        return reply(Status::group_busy);
+    } catch (const InvalidReceipt&) {
+        return reply(Status::invalid_receipt);
+    } catch (const InvalidOffset&) {
+        return reply(Status::invalid_offset);
+    } catch (const InvalidPartition&) {
+        return reply(Status::invalid_partition);
+    } catch (const PartitionCountMismatch&) {
+        return reply(Status::partition_count_mismatch);
+    } catch (const std::invalid_argument&) {
+        return reply(Status::invalid_request);
+    } catch (const std::out_of_range&) {
+        return reply(Status::unknown_topic);
+    } catch (const storage::StorageError& error) {
+        log_line("Storage error", error.what());
+        return reply(Status::storage_error);
+    }
+    return reply(Status::invalid_request);
 }
 
 Response decode_response(Operation operation, std::string_view body) {
