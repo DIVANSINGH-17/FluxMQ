@@ -117,8 +117,63 @@ class BrokerNetworkTest(unittest.TestCase):
             sock.sendall(frame(b"\x43" + last + struct.pack("!Q", 0)))
             self.assertEqual(receive_frame(sock), b"\x00" + payload)
 
+    def test_partial_request_does_not_block_another_client(self):
+        with self.connect() as slow:
+            slow.sendall(frame(b"\x01\x00\x04slow"))
+            self.assertEqual(receive_frame(slow), b"\x00")
+            append = frame(b"\x02\x00\x04slowfirst")
+            slow.sendall(append[:-1])
+            with self.connect() as fast:
+                fast.sendall(frame(b"\x02\x00\x04slowsecond"))
+                self.assertEqual(receive_frame(fast), b"\x00" + struct.pack("!Q", 0))
+            slow.sendall(append[-1:])
+            self.assertEqual(receive_frame(slow), b"\x00" + struct.pack("!Q", 1))
+        self.assertEqual(self.cli("read", "slow", "0"), b"record: second\n")
+        self.assertEqual(self.cli("read", "slow", "1"), b"record: first\n")
 
+    def test_concurrent_append_offsets(self):
+        self.cli("create", "race")
 
+        def publish(producer):
+            with self.connect() as sock:
+                payloads = [f"{producer}/{i}".encode() for i in range(20)]
+                sock.sendall(b"".join(frame(b"\x02\x00\x04race" + value) for value in payloads))
+                offsets = []
+                for _ in payloads:
+                    status, offset = struct.unpack("!BQ", receive_frame(sock))
+                    self.assertEqual(status, 0)
+                    offsets.append(offset)
+                self.assertEqual(offsets, sorted(offsets))
+                return list(zip(offsets, payloads))
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            records = sorted(pair for batch in pool.map(publish, range(8)) for pair in batch)
+        self.assertEqual([offset for offset, _ in records], list(range(160)))
+        with self.connect() as reader:
+            reader.sendall(b"".join(frame(b"\x03\x00\x04race" + struct.pack("!Q", offset))
+                                    for offset, _ in records))
+            for _, payload in records:
+                self.assertEqual(receive_frame(reader), b"\x00" + payload)
+
+    def test_waiting_clients_resume_after_saturation(self):
+        # Each acknowledged connection occupies one worker until we close it.
+        with ExitStack() as sockets:
+            active = []
+            for i in range(4):
+                sock = sockets.enter_context(self.connect())
+                sock.sendall(frame(b"\x01\x00\x02w" + bytes([i])))
+                self.assertEqual(receive_frame(sock), b"\x00")
+                active.append(sock)
+            waiting = []
+            for i in range(12):
+                sock = sockets.enter_context(self.connect())
+                sock.sendall(frame(b"\x01\x00\x02q" + bytes([i])))
+                sock.shutdown(socket.SHUT_WR)
+                waiting.append(sock)
+            for sock in active:
+                sock.close()
+            for sock in waiting:
+                self.assertEqual(receive_frame(sock), b"\x00")
 
 
 
