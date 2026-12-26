@@ -97,3 +97,7 @@ On ARM64 macOS with Apple Clang 21, all seven CTest entries passed three times i
 The image build now completes, and all seven CTest entries passed once on ARM64 Alpine 3.22 in a Release build with warnings as errors. The test entries ran in separate containers. The earlier failure left a cached Alpine image that could not run (`exec format error`). Removing that cache entry fixed it, with no change to FluxMQ.
 
 In the compose setup, a record appended to the leader was read from the follower. After `docker compose down` and `up`, both brokers still returned it and accepted a new one. The GitHub Actions workflow, x86-64 Linux and sanitizer builds on Linux have not run yet.
+
+## 2026-12-26 — First GitHub Actions run
+
+Five of six jobs passed: Ubuntu 24.04 with GCC, with Clang, with AddressSanitizer and UndefinedBehaviorSanitizer, with ThreadSanitizer, and the Docker build. The macOS job failed to compile because Apple Clang 17 on the `macos-15` runner does not provide `std::jthread` or `std::stop_token`. The job now uses `macos-26`, which has Apple Clang 21 like the development machine. That change has not run yet.

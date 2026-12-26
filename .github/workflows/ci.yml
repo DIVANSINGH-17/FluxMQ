@@ -15,7 +15,7 @@ jobs:
         include:
           - {name: Linux GCC, os: ubuntu-24.04, cxx: g++}
           - {name: Linux Clang, os: ubuntu-24.04, cxx: clang++}
-          - {name: macOS, os: macos-15, cxx: clang++}
+          - {name: macOS, os: macos-26, cxx: clang++}
           - {name: Address and UB sanitizers, os: ubuntu-24.04, cxx: clang++, sanitize: "address,undefined"}
           - {name: Thread sanitizer, os: ubuntu-24.04, cxx: clang++, sanitize: thread}
     name: ${{ matrix.name }}

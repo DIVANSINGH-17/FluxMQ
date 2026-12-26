@@ -4,7 +4,7 @@ FluxMQ is a learning project to build a distributed append-only message broker f
 
 ## Build and test
 
-From the repository root, use a C++20 compiler and CMake 3.20 or later. These commands assume a single-configuration generator such as Unix Makefiles.
+From the repository root, use a C++20 compiler and CMake 3.20 or later. The standard library must provide `std::jthread`. On macOS, Apple Clang 21 works and Apple Clang 17 does not. These commands assume a single-configuration generator such as Unix Makefiles.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
