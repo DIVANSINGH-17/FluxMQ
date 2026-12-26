@@ -10,7 +10,7 @@
 8. Benchmark representative workloads and optimize measured bottlenecks.
 9. Expand test coverage, validate Linux compatibility and add Docker, CI and operational documentation.
 
-Phases 1 through 8 are complete on ARM64 macOS. Phase 9 is complete except for a passing macOS job in GitHub Actions. The build and tests also pass on Linux.
+Phases 1 through 9 are complete. The build and tests pass on ARM64 macOS and on Linux.
 
 ## Phase 7 milestones
 
@@ -29,8 +29,7 @@ Complete. A load generator and repeatable workloads, with four measured optimiza
 
 - **Complete** — Clean stop on SIGTERM, wider test coverage and an [operations guide](OPERATIONS.md).
 - **Complete** — Dockerfile and `compose.yaml`, with the build and all tests passing on ARM64 Alpine Linux.
-- **Complete** — GitHub Actions jobs for Ubuntu with GCC, Clang and sanitizers, and for the Docker image.
-- **Open** — Confirm the macOS job on the `macos-26` runner. The first run used `macos-15`, whose standard library lacks `std::jthread`.
+- **Complete** — GitHub Actions jobs for macOS, for Ubuntu with GCC, Clang and sanitizers, and for the Docker image.
 
 ## Possible later work
 

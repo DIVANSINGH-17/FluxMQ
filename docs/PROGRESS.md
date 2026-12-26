@@ -100,4 +100,4 @@ In the compose setup, a record appended to the leader was read from the follower
 
 ## 2026-12-26 — First GitHub Actions run
 
-Five of six jobs passed: Ubuntu 24.04 with GCC, with Clang, with AddressSanitizer and UndefinedBehaviorSanitizer, with ThreadSanitizer, and the Docker build. The macOS job failed to compile because Apple Clang 17 on the `macos-15` runner does not provide `std::jthread` or `std::stop_token`. The job now uses `macos-26`, which has Apple Clang 21 like the development machine. That change has not run yet.
+Five of six jobs passed: Ubuntu 24.04 with GCC, with Clang, with AddressSanitizer and UndefinedBehaviorSanitizer, with ThreadSanitizer, and the Docker build. The macOS job failed to compile because Apple Clang 17 on the `macos-15` runner does not provide `std::jthread` or `std::stop_token`. The job now uses `macos-26`, which has Apple Clang 21 like the development machine. With that change all six jobs passed, which completes Phase 9.
