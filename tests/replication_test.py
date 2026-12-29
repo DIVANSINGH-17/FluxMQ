@@ -617,6 +617,454 @@ class CatchUpTest(Cluster):
             self.assert_records(node, history + [payload for _, payload in added])
 
 
+class FailoverTest(Cluster):
+    ORDERS = [b"Pizza", b"", b"a\0b"]
+
+    def start_in(self, name, role, peer=None, port=0):
+        """Run any role on a named directory. The base class ties the two together."""
+        command = [EXECUTABLE, "serve", str(port), "--data-dir", str(self.root / name),
+                   "--" + role, "orders"] + ([str(peer)] if peer else [])
+        process = subprocess.Popen(command, stdout=subprocess.PIPE)
+        self.addCleanup(self.stop, process)
+        greeting = process.stdout.readline()
+        self.assertTrue(greeting.startswith(b"Listening on 127.0.0.1:"), greeting)
+        bound = int(greeting.split(b":")[1])
+        self.processes[bound] = process
+        return bound
+
+    def pair(self, *records):
+        """Aman leads term 1, Rahul follows and holds every record."""
+        rahul = self.start_in("rahul", "follower")
+        aman = self.start_in("aman", "leader", rahul)
+        self.assertEqual(request(aman, SYNC), synced(0))
+        for offset, payload in enumerate(records):
+            self.assertEqual(request(aman, APPEND + payload), ok(offset))
+        return aman, rahul
+
+    def promote(self, port, peer):
+        return request(port, PROMOTE + struct.pack("!H", peer))
+
+    def assert_role(self, port, role, term, following, peer=0):
+        self.assertEqual(struct.unpack("!BBQQH", request(port, ROLE)),
+                         (0, role, term, following, peer))
+
+    def refused_start(self, name, *args):
+        result = subprocess.run([EXECUTABLE, "serve", "0", "--data-dir", str(self.root / name), *args],
+                                capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        return result.stderr
+
+    def test_leader_killed_and_returns(self):
+        aman, rahul = self.pair(*self.ORDERS)
+        self.assert_role(aman, LEADER, 1, 3, rahul)
+        self.assert_role(rahul, READY, 1, 3)
+        self.stop(self.processes[aman])
+        self.assertEqual(request(rahul, APPEND + b"early"), b"\x0b")
+        self.assertEqual(self.promote(rahul, aman), ok(2))
+        self.assert_role(rahul, LEADER, 2, 3, aman)
+        self.assert_records(rahul, self.ORDERS)
+        # Success still means two copies, so a lone new leader accepts nothing.
+        self.assertEqual(request(rahul, APPEND + b"alone"), b"\x0c")
+
+        # The old leader returns with its original command and still believes it leads.
+        self.start_in("aman", "leader", rahul, port=aman)
+        self.assert_role(aman, LEADER, 1, 3, rahul)
+        self.assertEqual(request(aman, APPEND + b"split"), b"\x10")
+        self.assertEqual(request(aman, APPEND + b"split"), b"\x0b")
+        self.assertEqual(request(aman, SYNC), b"\x0b")
+        self.assert_role(aman, BEHIND, 2, 3)
+        self.assertEqual(request(rahul, APPEND + b"Tea"), ok(3))
+        self.assert_role(aman, READY, 2, 4)
+
+        # Both decisions survive restarts. A flag cannot undo the promotion.
+        for port in (aman, rahul):
+            self.stop(self.processes[port])
+        self.assertIn(b"follower in term 2", self.refused_start("aman", "--leader", "orders", str(rahul)))
+        self.start_in("aman", "follower", port=aman)
+        self.start_in("rahul", "leader", aman, port=rahul)
+        self.assertEqual(request(rahul, APPEND + b"Cake"), ok(4))
+        for node in (aman, rahul):
+            self.assert_records(node, self.ORDERS + [b"Tea", b"Cake"])
+
+    def test_planned_handover_and_back(self):
+        aman, rahul = self.pair(b"Pizza")
+        self.assertEqual(self.promote(rahul, aman), ok(2))
+        # The new leader's first contact demotes the old one without a restart.
+        self.assertEqual(request(rahul, APPEND + b"Tea"), ok(1))
+        self.assert_role(aman, READY, 2, 2)
+        self.assertEqual(request(aman, APPEND + b"old"), b"\x0b")
+        self.assertEqual(self.promote(aman, rahul), ok(3))
+        self.assertEqual(request(aman, APPEND + b"Cake"), ok(2))
+        self.assert_role(rahul, READY, 3, 3)
+        for node in (aman, rahul):
+            self.assert_records(node, [b"Pizza", b"Tea", b"Cake"])
+
+    def test_incomplete_follower_cannot_lead(self):
+        records = [b"Order %d" % i for i in range(8)]
+        self.seed("aman", *records)
+        rahul = self.start_in("rahul", "follower")
+        self.assert_role(rahul, BEHIND, 0, 0)
+        self.assertEqual(self.promote(rahul, 1), b"\x0f")  # Never met a leader.
+        relay = Relay(rahul, lambda index, body, forward: None if index == 5 else forward())
+        aman = self.start_in("aman", "leader", relay.port)
+        self.assertEqual(request(aman, SYNC), b"\x0c")
+        self.stop(self.processes[aman])
+        self.assert_role(rahul, BEHIND, 1, 5)
+        self.assertEqual(self.promote(rahul, aman), b"\x0f")
+        self.stop(self.processes[rahul])
+        self.start_in("rahul", "follower", port=rahul)
+        self.assertIn(b"may lack confirmed records", self.cli(rahul, "promote", str(aman), error=True))
+        self.start_in("aman", "leader", rahul, port=aman)
+        self.assertEqual(request(aman, SYNC), synced(8))
+        self.stop(self.processes[rahul])
+        self.start_in("rahul", "follower", port=rahul)
+        self.assert_role(rahul, READY, 1, 8)
+        self.assertEqual(self.promote(rahul, aman), ok(2))
+
+    def test_slow_last_copy_still_marks_follower_ready(self):
+        """The time limit expires during the final record of a catch-up."""
+        self.seed("aman", b"Pizza")
+        rahul = self.start_in("rahul", "follower")
+
+        def slow(index, body, forward):
+            if index is not None:
+                time.sleep(0.7)
+            return forward()
+        aman = self.start_in("aman", "leader", Relay(rahul, slow).port)
+        self.assertEqual(request(aman, SYNC), synced(1))
+        self.assert_role(rahul, READY, 1, 1)
+
+    def test_leader_loses_its_disk(self):
+        aman, rahul = self.pair(*self.ORDERS)
+        self.stop(self.processes[aman])
+        (self.root / "aman").rename(self.root / "lost")
+        self.start_in("aman", "leader", rahul, port=aman)
+        # An empty leader must not overwrite or disqualify the only full copy.
+        self.assertEqual(request(aman, SYNC), b"\x0d")
+        self.assert_role(rahul, READY, 1, 3)
+        self.assertEqual(self.promote(rahul, aman), ok(2))
+        self.assertEqual(request(rahul, SYNC), synced(3))
+        self.assert_role(aman, READY, 2, 3)
+        for node in (aman, rahul):
+            self.assert_records(node, self.ORDERS)
+
+    def test_unconfirmed_tail_on_old_leader(self):
+        rahul = self.start_in("rahul", "follower")
+        relay = Relay(rahul, lambda index, body, forward: None if index == 1 else forward())
+        aman = self.start_in("aman", "leader", relay.port)
+        self.assertEqual(request(aman, APPEND + b"Pizza"), ok(0))
+        self.assertEqual(request(aman, APPEND + b"unconfirmed"), b"\x0e")
+        self.stop(self.processes[aman])
+        self.assertEqual(self.promote(rahul, aman), ok(2))
+        self.start_in("aman", "follower", port=aman)
+        before = self.files("aman"), self.files("rahul")
+        for body in (SYNC, APPEND + b"Tea"):
+            self.assertEqual(request(rahul, body), b"\x0d")
+        self.assertEqual((self.files("aman"), self.files("rahul")), before)
+        # The documented repair: set the old log aside and copy from the leader.
+        self.stop(self.processes[aman])
+        (self.root / "aman").rename(self.root / "aside")
+        self.start_in("aman", "follower", port=aman)
+        self.assertEqual(request(rahul, SYNC), synced(1))
+        self.assertEqual(request(rahul, APPEND + b"Tea"), ok(1))
+        for node in (aman, rahul):
+            self.assert_records(node, [b"Pizza", b"Tea"])
+
+    def test_promotion_between_check_and_copy(self):
+        rahul = self.start_in("rahul", "follower")
+
+        def promote_first(index, body, forward):
+            if index == 1:
+                self.assertEqual(self.promote(rahul, 1), ok(2))
+            return forward()
+        aman = self.start_in("aman", "leader", Relay(rahul, promote_first).port)
+        self.assertEqual(request(aman, APPEND + b"Pizza"), ok(0))
+        self.assertIn(b"newer leader", self.cli(aman, "append", "late", error=True))
+        self.assert_role(aman, BEHIND, 2, 2)
+        self.assert_records(rahul, [b"Pizza"])
+
+    def test_append_waiting_during_demotion(self):
+        """A producer passes the first role check, then waits while its broker is demoted."""
+        rahul = self.start_in("rahul", "follower")
+        waiting, release = threading.Event(), threading.Event()
+
+        def hold(index, body, forward):
+            if armed.is_set():
+                waiting.set()
+                release.wait(1.5)
+            return forward()
+        armed = threading.Event()
+        relay = Relay(rahul, hold)
+        aman = self.start_in("aman", "leader", relay.port)
+        self.assertEqual(request(aman, SYNC), synced(0))
+        armed.set()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(request, aman, APPEND + b"first")
+            self.assertTrue(waiting.wait(5))
+            second = pool.submit(request, aman, APPEND + b"second")
+            time.sleep(0.3)
+            self.assertEqual(self.promote(rahul, aman), ok(2))
+            release.set()
+            self.assertEqual((first.result(), second.result()), (b"\x10", b"\x0b"))
+        # The waiting append never used the new term to contact a peer.
+        self.assertEqual(relay.connections, 1)
+        for node in (aman, rahul):
+            self.assert_records(node, [])
+
+    def test_delayed_frames_from_old_term(self):
+        aman, rahul = self.pair(b"Pizza")
+        self.assertEqual(self.promote(rahul, aman), ok(2))
+        self.assertEqual(request(rahul, SYNC), synced(1))
+        for node in (rahul, aman):  # The new leader and its follower both refuse.
+            self.assertEqual(request(node, copy([b"Pizza"], b"late")), stale(2))
+            self.assertEqual(request(node, probe(b"Pizza")), stale(2))
+            self.stop(self.processes[node])
+        self.start_in("aman", "follower", port=aman)
+        self.assertEqual(request(aman, copy([b"Pizza"], b"late")), stale(2))
+        self.assert_records(aman, [b"Pizza"])
+
+    def poll(self, port, group=b"g"):
+        """Return the offset, receipt and payload of a delivery."""
+        reply = request(port, b"\x04" + self.group(group))
+        self.assertEqual(reply[0], 0, reply)
+        return (*struct.unpack("!QQ", reply[1:17]), reply[17:])
+
+    @staticmethod
+    def group(name):
+        return TOPIC + struct.pack("!H", len(name)) + name
+
+    def commit(self, port, offset, receipt, group=b"g"):
+        return request(port, b"\x05" + self.group(group) + struct.pack("!QQ", offset, receipt))
+
+    def work(self, port, group=b"g"):
+        offset, receipt, _ = self.poll(port, group)
+        self.assertEqual(self.commit(port, offset, receipt, group), ok(offset + 1))
+        return offset, receipt
+
+    def test_groups_resume_on_new_leader(self):
+        aman, rahul = self.pair(*self.ORDERS)
+        self.work(aman)
+        offset, receipt = self.work(aman)
+        self.work(aman, b"billing")
+        self.stop(self.processes[aman])
+        self.stop(self.processes[rahul])  # Copied positions are on disk.
+        self.start_in("rahul", "follower", port=rahul)
+        self.assertEqual(self.promote(rahul, aman), ok(2))
+        # A worker that lost its reply can repeat its last commit on the new leader.
+        self.assertEqual(self.commit(rahul, offset, receipt), ok(2))
+        self.assertEqual(self.poll(rahul)[::2], (2, b"a\0b"))
+        self.assertEqual(self.poll(rahul, b"billing")[::2], (1, b""))
+        self.assertEqual(self.poll(rahul, b"new")[::2], (0, b"Pizza"))
+
+    def test_repeated_commit_after_handover(self):
+        aman, rahul = self.pair(b"Pizza")
+        offset, receipt = self.work(aman)
+        self.assertEqual(self.promote(rahul, aman), ok(2))
+        self.assertEqual(self.commit(rahul, offset, receipt), ok(1))
+        self.assertEqual(self.commit(rahul, offset, receipt + 1), b"\x08")
+
+    def test_commit_without_follower_is_repaired(self):
+        aman, rahul = self.pair(*self.ORDERS)
+        self.work(aman)
+        self.stop(self.processes[rahul])
+        self.work(aman)
+        self.work(aman, b"billing")
+        self.start_in("rahul", "follower", port=rahul)
+        self.work(aman)  # The next commit skips over the missed position.
+        self.assertEqual(request(aman, SYNC), synced(3))  # Sync copies the idle group.
+        before = self.files("rahul")
+        self.assertEqual(request(aman, SYNC), synced(3))
+        self.assertEqual(self.files("rahul"), before)  # Known positions are not rewritten.
+        self.stop(self.processes[aman])
+        self.stop(self.processes[rahul])
+        self.start_in("rahul", "follower", port=rahul)
+        self.assertEqual(self.promote(rahul, aman), ok(2))
+        self.assertEqual(request(rahul, b"\x06" + self.group(b"g")), ok(3))
+        self.assertEqual(request(rahul, b"\x06" + self.group(b"billing")), ok(1))
+
+    def test_group_never_moves_backward_or_past_history(self):
+        aman, rahul = self.pair(b"Pizza", b"Tea")
+        self.work(aman)
+        self.work(aman)
+
+        def send(records, term=1, group=b"g", receipt=struct.pack("!Q", 9)):
+            header = struct.pack("!Q", term) + position(*records)
+            return request(rahul, b"\x0d" + TOPIC + header + receipt + group)
+        confirmed = b"\0" + position(b"Pizza", b"Tea")
+        self.assertEqual(send([b"Pizza"]), confirmed)
+        self.assertEqual(send([b"Coffee"], group=b"x"), b"\x0d")
+        self.assertEqual(send([b"Pizza", b"Tea", b"Cake"], group=b"x"), b"\x0d")
+        for bad in (send([b"Pizza"], group=b""), send([b"Pizza"], group=b"", receipt=b"1234567")):
+            self.assertEqual(bad, b"\x05")
+        self.assertEqual(self.promote(rahul, aman), ok(2))
+        self.assertEqual(send([b"Pizza"], group=b"x"), stale(2))
+        self.assertEqual(request(rahul, b"\x06" + self.group(b"g")), ok(2))
+        self.assertEqual(request(rahul, b"\x06" + self.group(b"x")), ok(0))
+
+    def test_old_leader_cannot_confirm_a_commit(self):
+        aman, rahul = self.pair(b"Pizza")
+        offset, receipt, _ = self.poll(aman)
+        self.assertEqual(self.promote(rahul, aman), ok(2))
+        self.assertEqual(self.commit(aman, offset, receipt), b"\x10")
+        self.assertEqual(self.poll(rahul)[0], 0)  # Delivered again, never skipped.
+
+    def test_many_groups_copy_in_bounded_steps(self):
+        aman, rahul = self.pair(b"Pizza")
+        self.stop(self.processes[rahul])
+        names = [b"group %d" % i for i in range(8)]
+        for name in names:
+            self.work(aman, name)
+        self.start_in("rahul", "follower", port=rahul)
+
+        def slow(index, body, forward):
+            if body[0] == 13:
+                time.sleep(0.2)
+            return forward()
+        self.assertEqual(self.promote(aman, Relay(rahul, slow).port), ok(2))
+        output = self.cli(aman, "sync")
+        self.assertIn(b"copying group positions\n", output)
+        self.assertTrue(output.endswith(b"synced, next offset: 1\n"))
+        self.assertEqual(self.promote(rahul, aman), ok(3))
+        for name in names:
+            self.assertEqual(request(rahul, b"\x06" + self.group(name)), ok(1))
+
+    def test_network_split_with_both_brokers_alive(self):
+        """The leader runs on but cannot reach its follower, which gets promoted."""
+        rahul = self.start_in("rahul", "follower")
+        cut = threading.Event()
+        relay = Relay(rahul, lambda index, body, forward: None if cut.is_set() else forward())
+        aman = self.start_in("aman", "leader", relay.port)
+        self.assertEqual(request(aman, APPEND + b"Pizza"), ok(0))
+        cut.set()
+        chef = self.start_in("chef", "follower")
+        self.assertEqual(self.promote(rahul, chef), ok(2))
+        self.assertEqual(request(rahul, SYNC), synced(1))
+        self.assertEqual(request(rahul, APPEND + b"Tea"), ok(1))
+        self.assertEqual(request(aman, APPEND + b"split"), b"\x0c")
+        self.assert_records(aman, [b"Pizza"])
+        cut.clear()
+        self.assertEqual(request(aman, APPEND + b"split"), b"\x10")
+        self.assert_records(rahul, [b"Pizza", b"Tea"])
+
+    def test_two_promotions_from_the_same_term(self):
+        aman, rahul = self.pair(b"Pizza")
+        self.assertEqual(self.promote(aman, rahul), ok(2))
+        self.assertEqual(self.promote(rahul, aman), ok(2))
+        # Neither can confirm a record, so the tie stops writes instead of splitting them.
+        for node in (aman, rahul):
+            self.assertEqual(request(node, APPEND + b"tie"), b"\x0c")
+            self.assert_records(node, [b"Pizza"])
+        self.assertEqual(self.promote(rahul, aman), ok(3))
+        self.assertEqual(request(rahul, APPEND + b"Tea"), ok(1))
+        self.assert_role(aman, READY, 3, 2)
+
+    def test_leader_moves_to_another_follower(self):
+        aman, rahul = self.pair(b"Pizza")
+        chef = self.start_in("chef", "follower")
+        self.assertEqual(self.promote(aman, chef), ok(2))
+        self.assertEqual(request(aman, APPEND + b"early"), b"\x0f")
+        self.assertEqual(request(aman, SYNC), synced(1))
+        self.assertEqual(request(aman, APPEND + b"Tea"), ok(1))
+        self.assert_records(chef, [b"Pizza", b"Tea"])
+        # The earlier follower still runs, but the leader no longer talks to it.
+        self.assert_role(rahul, READY, 1, 1)
+
+    def test_state_that_cannot_be_saved(self):
+        aman, rahul = self.pair(b"Pizza")
+        blocker = self.root / "rahul" / "replica.state.tmp"
+        blocker.mkdir()  # Opening it as a file fails, even for root.
+        self.assertEqual(self.promote(rahul, aman), b"\x06")
+        self.assert_role(rahul, READY, 1, 1)
+        self.assertEqual(request(aman, APPEND + b"Tea"), ok(1))
+        # A broker that cannot save a newer term must not obey it either.
+        self.assertEqual(request(rahul, probe(b"Pizza", b"Tea", term=7)), b"\x06")
+        self.assert_role(rahul, READY, 1, 2)
+        blocker.rmdir()
+        self.assertEqual(self.promote(rahul, aman), ok(2))
+
+    def test_startup_checks_saved_state(self):
+        aman, rahul = self.pair(b"Pizza")
+        for port in (aman, rahul):
+            self.stop(self.processes[port])
+        for name in ("aman", "rahul"):
+            self.assertIn(b"replicated topic", self.refused_start(name))
+        self.assertIn(b"different topic", self.refused_start("rahul", "--follower", "drinks"))
+        path = self.root / "rahul" / "replica.state"
+        saved = path.read_bytes()
+        for bad in (b"", saved[:-1], saved[:5] + b"\1" + saved[6:], saved + b"x"):
+            path.write_bytes(bad)
+            self.assertIn(b"damaged", self.refused_start("rahul", "--follower", "orders"))
+            self.assertEqual(path.read_bytes(), bad)
+        path.write_bytes(saved)
+        # A crash before the rename leaves a partial temporary file. It is ignored.
+        (self.root / "rahul" / "replica.state.tmp").write_bytes(b"FM")
+        self.start_in("rahul", "follower", port=rahul)
+        self.assert_role(rahul, READY, 1, 1)
+        self.assertEqual(self.promote(rahul, aman), ok(2))
+
+    def test_invalid_requests_and_cli(self):
+        aman, rahul = self.pair(b"Pizza")
+        for port in (0, rahul):
+            self.assertEqual(self.promote(rahul, port), b"\x05")
+        for body in (PROMOTE, PROMOTE + b"\0", PROMOTE + b"\0\1x", ROLE + b"x",
+                     b"\x4c" + TOPIC + b"\0\0"):
+            self.assertEqual(request(rahul, body), b"\x05")
+        self.assertEqual(request(rahul, b"\x0c\0\1x"), b"\x03")
+        self.assert_role(rahul, READY, 1, 1)
+        self.assertEqual(self.cli(aman, "role"), b"leader, term 1, next offset 1, follower port %d\n" % rahul)
+        self.assertEqual(self.cli(rahul, "role"), b"follower, term 1, next offset 1, ready to promote\n")
+        self.assertEqual(self.cli(rahul, "promote", str(aman)), b"promoted, leader in term 2\n")
+        self.assertIn(b"newer leader", self.cli(aman, "sync", error=True))
+        self.assertEqual(self.cli(aman, "role"), b"follower, term 2, next offset 1, not ready to promote\n")
+        alone = subprocess.Popen([EXECUTABLE, "serve", "0"], stdout=subprocess.PIPE)
+        self.addCleanup(self.stop, alone)
+        port = int(alone.stdout.readline().split(b":")[1])
+        self.assertEqual(request(port, ROLE), b"\x0b")
+        self.assertIn(b"does not replicate", self.cli(port, "promote", "1", error=True))
+
+    def test_no_order_is_confirmed_twice_during_handovers(self):
+        """Producers keep using both brokers while leadership moves back and forth."""
+        aman, rahul = self.pair()
+        done = threading.Event()
+
+        def produce(worker):
+            confirmed, count = [], 0
+            while not done.is_set():
+                node = (aman, rahul)[(count + worker) % 2]
+                payload = b"%d-%d" % (worker, count)
+                count += 1
+                reply = request(node, APPEND + payload)
+                if reply[0] == 0:
+                    confirmed.append((struct.unpack("!xQ", reply)[0], payload))
+                else:
+                    self.assertIn(reply, (b"\x0b", b"\x0c", b"\x0d", b"\x0e", b"\x0f", b"\x10"))
+                time.sleep(0.01)
+            return confirmed
+
+        moves = 0
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            producers = [pool.submit(produce, i) for i in range(3)]
+            try:
+                term, leader, other = 1, aman, rahul
+                for _ in range(6):
+                    time.sleep(0.4)
+                    reply = self.promote(other, leader)
+                    if reply[0] != 0:
+                        self.assertEqual(reply, b"\x0f")
+                        continue
+                    term, leader, other = term + 1, other, leader
+                    moves += 1
+                    self.assertEqual(reply, ok(term))
+                time.sleep(0.4)
+            finally:
+                done.set()
+            confirmed = sorted(record for p in producers for record in p.result())
+        self.assertGreater(moves, 0)
+        self.assertGreater(len(confirmed), 0)
+        offsets = [offset for offset, _ in confirmed]
+        self.assertEqual(len(offsets), len(set(offsets)))
+        for offset, payload in confirmed:
+            self.assertEqual(read(leader, offset), b"\0" + payload)
 
 
 if __name__ == "__main__":
