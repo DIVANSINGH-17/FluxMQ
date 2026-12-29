@@ -377,6 +377,244 @@ class ReplicationTest(Cluster):
         self.assertEqual(read(follower, 30), b"\0" + large)
 
 
+class CatchUpTest(Cluster):
+    RECORDS = [b"Pizza", b"", b"a\0b", b"Tea", b"Burger", b"Juice", b"Cake", b"Soup"]
+
+    def finish(self, leader):
+        """Repeat bounded steps the way the CLI does. Return the final reply."""
+        previous = -1
+        while True:
+            reply = request(leader, SYNC)
+            self.assertEqual((len(reply), reply[0]), (17, 0), reply)
+            follower_next, leader_next = struct.unpack("!QQ", reply[1:])
+            if follower_next == leader_next:
+                return reply
+            self.assertGreater(follower_next, previous)
+            previous = follower_next
+
+    def test_replacement_follower(self):
+        """The follower loses its disk. Records span several segment files."""
+        follower = self.start("follower")
+        leader = self.start("leader", follower)
+        large = [bytes([i]) * (MAX_BODY - len(APPEND)) for i in range(3)]
+        records = self.RECORDS + large + [b"last"]
+        for offset, payload in enumerate(records):
+            self.assertEqual(request(leader, APPEND + payload), ok(offset))
+        group = TOPIC + b"\0\1g"
+        order = request(leader, b"\x04" + group)
+        self.assertEqual(request(leader, b"\x05" + group + order[1:17]), ok(1))
+        self.stop(self.processes[follower])
+        (self.root / "follower").rename(self.root / "lost")
+        self.start("follower", port=follower)
+        self.assertGreater(len(self.files("leader")), 1)
+
+        self.assertIn(b"record not stored", self.cli(leader, "append", "early", error=True))
+        self.assertEqual(read(leader, len(records)), b"\x02")
+        self.assertTrue(self.cli(leader, "sync").endswith(b"synced, next offset: 12\n"))
+        self.assertEqual(request(leader, SYNC), synced(12))
+        self.assertEqual(request(leader, APPEND + b"after"), ok(12))
+        self.assertEqual(request(leader, b"\x06" + group), ok(1))
+        for port in (leader, follower):
+            self.stop(self.processes[port])
+        follower = self.start("follower")
+        leader = self.start("leader", follower)
+        self.assertEqual(request(leader, SYNC), synced(13))
+        for node in (leader, follower):
+            self.assert_records(node, records + [b"after"])
+
+    def test_thousand_orders_keep_existing_prefix(self):
+        records = [b"Order %d" % i for i in range(1, 1001)]
+        self.seed("leader", *records)
+        self.seed("follower", *records[:400])
+        before, = self.files("follower").values()
+        relay = Relay(self.start("follower"), lambda index, body, forward: forward())
+        leader = self.start("leader", relay.port)
+        self.assertEqual(self.finish(leader), synced(1000))
+        self.assertEqual(relay.copies, 600)
+        after, = self.files("follower").values()
+        self.assertTrue(after.startswith(before))
+        self.assertEqual(after, *self.files("leader").values())
+
+    def test_unsafe_histories_stay_untouched(self):
+        root = self.root
+        cases = {
+            "different first record": ([b"A", b"B", b"C"], [b"X"]),
+            "different later record": ([b"A", b"B", b"C", b"D"], [b"A", b"X"]),
+            "different boundaries": ([b"A", b"BC", b"D"], [b"AB"]),
+            "follower ahead": ([b"A"], [b"A", b"B", b"C"]),
+            "leader lost its log": ([], [b"A", b"B"]),
+        }
+        for name, (ours, theirs) in cases.items():
+            with self.subTest(name):
+                self.root = root / name
+                self.seed("leader", *ours)
+                self.seed("follower", *theirs)
+                before = self.files("leader"), self.files("follower")
+                leader = self.start("leader", self.start("follower"))
+                self.assertEqual(request(leader, SYNC), b"\x0d")
+                self.assertEqual(request(leader, APPEND + b"new"), b"\x0d")
+                self.assertIn(b"inspect both logs", self.cli(leader, "sync", error=True))
+                self.assertEqual((self.files("leader"), self.files("follower")), before)
+
+    def interrupt(self, hook, expected):
+        """Run one catch-up that fails at copy 3. Return after the failure."""
+        self.seed("leader", *self.RECORDS)
+        self.follower = self.start("follower")
+        self.relay = Relay(self.follower, lambda index, body, forward:
+                           hook(forward) if index == 3 else forward())
+        self.leader = self.start("leader", self.relay.port)
+        if expected is None:
+            with self.assertRaises((EOFError, ConnectionError)):
+                request(self.leader, SYNC)
+        else:
+            self.assertEqual(request(self.leader, SYNC), expected)
+        self.assertEqual(self.relay.copies, 4)  # Nothing is sent after a failure.
+
+    def resume(self, already_copied):
+        """Restart both brokers, then finish without duplicates or gaps."""
+        for process in self.processes.values():
+            self.stop(process)
+        follower = self.start("follower")
+        self.assert_records(follower, self.RECORDS[:already_copied])
+        relay = Relay(follower, lambda index, body, forward: forward())
+        leader = self.start("leader", relay.port)
+        self.assertEqual(request(leader, APPEND + b"early"), b"\x0f")
+        self.assertEqual(self.finish(leader), synced(8))
+        self.assertEqual(relay.copies, 8 - already_copied)
+        self.assertEqual(request(leader, APPEND + b"new"), ok(8))
+        for node in (leader, follower):
+            self.assert_records(node, self.RECORDS + [b"new"])
+
+    def test_link_cut_before_follower_write(self):
+        self.interrupt(lambda forward: None, b"\x0c")
+        self.resume(3)
+
+    def test_link_cut_after_follower_write(self):
+        def save_then_cut(forward):
+            forward()
+        self.interrupt(save_then_cut, b"\x0c")
+        self.resume(4)
+
+    def test_follower_killed(self):
+        self.interrupt(lambda forward: self.stop(self.processes[self.follower]), b"\x0c")
+        self.resume(3)
+
+    def test_leader_killed(self):
+        self.interrupt(lambda forward: self.stop(self.processes[self.leader]), None)
+        self.resume(3)
+
+    def test_wrong_confirmation(self):
+        def lie(forward):
+            forward()
+            return b"\0" + position(b"wrong")
+        self.interrupt(lie, b"\x0d")
+        self.resume(4)
+
+    def test_follower_storage_error(self):
+        def hide_segment(forward):
+            segment, = (self.root / "follower").glob("*.fmq")
+            self.hidden = segment, segment.rename(segment.with_suffix(".hidden"))
+            return forward()
+        self.interrupt(hide_segment, b"\x0c")
+        # The follower must not claim a record that its disk refused.
+        self.assertEqual(request(self.follower, probe(*self.RECORDS)), b"\0" + position(*self.RECORDS[:3]))
+        self.assertEqual(request(self.leader, SYNC), b"\x0c")
+        segment, hidden = self.hidden
+        hidden.rename(segment)
+        self.resume(3)
+
+    def slow_pair(self):
+        self.seed("leader", *self.RECORDS)
+        follower = self.start("follower")
+
+        def slow(index, body, forward):
+            if index is not None:
+                time.sleep(0.2)
+            return forward()
+        relay = Relay(follower, slow)
+        return follower, relay, self.start("leader", relay.port)
+
+    def test_steps_are_bounded(self):
+        follower, relay, leader = self.slow_pair()
+        reply = request(leader, SYNC)
+        follower_next, leader_next = struct.unpack("!xQQ", reply)
+        self.assertEqual(leader_next, 8)
+        self.assertTrue(0 < follower_next < 8, follower_next)
+        self.assertEqual((relay.connections, relay.copies), (1, follower_next))
+        # Between steps producers are refused and both logs stay readable.
+        self.assertEqual(request(leader, APPEND + b"early"), b"\x0f")
+        self.assertEqual(read(leader, 7), b"\0Soup")
+        self.assert_records(follower, self.RECORDS[:follower_next])
+        self.assertEqual(self.finish(leader), synced(8))
+        self.assertEqual(relay.copies, 8)
+        self.assertEqual(request(leader, APPEND + b"new"), ok(8))
+
+    def test_cli_reports_progress(self):
+        follower, _, leader = self.slow_pair()
+        lines = self.cli(leader, "sync").splitlines()
+        self.assertGreater(len(lines), 1)
+        for line in lines[:-1]:
+            self.assertRegex(line, rb"^catching up, follower has [1-7] of 8 records$")
+        self.assertEqual(lines[-1], b"synced, next offset: 8")
+        self.assert_records(follower, self.RECORDS)
+
+    def test_reads_continue_while_a_copy_waits(self):
+        self.seed("leader", *self.RECORDS)
+        follower = self.start("follower")
+        waiting, release = threading.Event(), threading.Event()
+
+        def hold(index, body, forward):
+            if index == 2:
+                waiting.set()
+                release.wait(1.5)
+            return forward()
+        leader = self.start("leader", Relay(follower, hold).port)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(self.finish, leader)
+            self.assertTrue(waiting.wait(5))
+            self.assert_records(leader, self.RECORDS)
+            self.assert_records(follower, self.RECORDS[:2])
+            self.assertFalse(result.done())
+            release.set()
+            self.assertEqual(result.result(), synced(8))
+
+    def test_late_copy_cannot_rewrite_history(self):
+        self.seed("leader", *self.RECORDS)
+        follower = self.start("follower")
+        leader = self.start("leader", follower)
+        self.assertEqual(self.finish(leader), synced(8))
+        before = self.files("follower")
+        # A delayed duplicate from an abandoned connection arrives afterwards.
+        self.assertEqual(request(follower, copy([], b"Pizza")), b"\x0d")
+        last = copy(self.RECORDS[:7], b"Soup")
+        self.assertEqual(request(follower, last), b"\0" + position(*self.RECORDS))
+        self.assertEqual(self.files("follower"), before)
+
+    def test_producers_and_operators_together(self):
+        history = [b"Order %d" % i for i in range(300)]
+        self.seed("leader", *history)
+        follower = self.start("follower")
+        leader = self.start("leader", follower)
+
+        def publish(i):
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                reply = request(leader, APPEND + b"new %d" % i)
+                if reply[0] == 0:
+                    return struct.unpack("!xQ", reply)[0], b"new %d" % i
+                self.assertEqual(reply, b"\x0f")
+                time.sleep(0.01)
+            self.fail("writes never resumed")
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            producers = [pool.submit(publish, i) for i in range(20)]
+            with ThreadPoolExecutor(max_workers=2) as operators:
+                for reply in operators.map(self.finish, [leader] * 2):
+                    self.assertEqual(reply[0], 0)
+            added = sorted(p.result() for p in producers)
+        self.assertEqual([offset for offset, _ in added], list(range(300, 320)))
+        for node in (leader, follower):
+            self.assert_records(node, history + [payload for _, payload in added])
 
 
 
